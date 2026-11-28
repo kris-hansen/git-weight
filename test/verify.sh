@@ -671,7 +671,12 @@ code, out, err = run([], cwd=os.path.join(fixtures, "notrepo"))
 assert code == 3, code
 assert out == b"", out
 m = line.match(err)
-assert err[m.end():] == b"error: not inside a Git repository\r\n", err
+expected = (
+    b"error: not inside a Git repository\r\n"
+    b"hint: run git-weight inside a Git working tree, pass --repo <path>, "
+    b"or set GIT_DIR to the repository's git directory\r\n"
+)
+assert err[m.end():] == expected, err
 print("ok: heartbeat confined to bare runs and cleanly terminated on stderr")
 PYEOF
 

@@ -98,6 +98,88 @@ pub fn discover(allocator: std.mem.Allocator, start_path: []const u8) DiscoverEr
     return found;
 }
 
+/// Resolve a repository from the `GIT_DIR` / `GIT_WORK_TREE` environment
+/// variables, as `git` itself does. The raw values are supplied by the caller
+/// (`null` when unset). Returns:
+///   - a `Repository` when `git_dir_raw` is set and names a Git directory,
+///   - `null` when `git_dir_raw` is unset or empty (the caller falls back to
+///     walking up from the working directory),
+///   - `error.NotARepository` when `git_dir_raw` is set but does not resolve to
+///     a Git directory (matching `git`, which treats a bad `GIT_DIR` as fatal).
+///
+/// This closes the gap where tooling (Git hooks, some CI runners, `direnv`)
+/// exports `GIT_DIR` and `git` works, but a directory-walk discovery that
+/// starts outside the working tree finds nothing.
+pub fn fromEnv(allocator: std.mem.Allocator, git_dir_raw: ?[]const u8, work_tree_raw: ?[]const u8) DiscoverError!?Repository {
+    const git_dir = git_dir_raw orelse return null;
+    if (git_dir.len == 0) return null;
+
+    const git_dir_abs = std.Io.Dir.cwd().realPathFileAlloc(io(), git_dir, allocator) catch return error.NotARepository;
+    defer allocator.free(git_dir_abs);
+
+    // `realPathFileAlloc` returns a sentinel-terminated slice; keep that type so
+    // the matching free uses the correct length.
+    var work_tree_abs: ?[:0]u8 = null;
+    if (work_tree_raw) |wt| {
+        if (wt.len > 0) {
+            work_tree_abs = std.Io.Dir.cwd().realPathFileAlloc(io(), wt, allocator) catch null;
+        }
+    }
+    defer if (work_tree_abs) |w| allocator.free(w);
+
+    var found = (try fromGitDir(allocator, git_dir_abs, work_tree_abs)) orelse return error.NotARepository;
+    found.hash_algorithm = detectHashAlgorithm(allocator, found.common_dir);
+    return found;
+}
+
+/// Build a `Repository` from an absolute git directory path. Returns `null`
+/// when the path is not a git directory: it must contain a `HEAD` file, and
+/// its resolved common directory must contain `objects`. A `commondir` file
+/// marks a linked worktree, whose objects/refs live in the shared common dir.
+fn fromGitDir(allocator: std.mem.Allocator, git_dir_abs: []const u8, worktree_opt: ?[]const u8) DiscoverError!?Repository {
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const head = std.fmt.bufPrint(&buf, "{s}/HEAD", .{git_dir_abs}) catch return error.Unexpected;
+    if (statPath(head) == null) return null;
+
+    const gd = try allocator.dupe(u8, git_dir_abs);
+    errdefer allocator.free(gd);
+
+    var common_dir: []const u8 = gd;
+    var kind: RepoKind = if (worktree_opt == null) .bare else .normal;
+    {
+        var cbuf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const commondir_file = std.fmt.bufPrint(&cbuf, "{s}/commondir", .{git_dir_abs}) catch return error.Unexpected;
+        if (std.Io.Dir.cwd().readFileAlloc(io(), commondir_file, allocator, std.Io.Limit.limited(4096)) catch null) |cd_raw| {
+            defer allocator.free(cd_raw);
+            const cd = std.mem.trimEnd(u8, cd_raw, "\r\n");
+            if (cd.len > 0) {
+                common_dir = try std.fs.path.resolve(allocator, &.{ gd, cd });
+                kind = .worktree;
+            }
+        }
+    }
+    errdefer if (common_dir.ptr != gd.ptr) allocator.free(common_dir);
+
+    // Objects live under the common dir; require it so a directory that merely
+    // holds a HEAD file is not mistaken for a repository.
+    var obuf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const objects = std.fmt.bufPrint(&obuf, "{s}/objects", .{common_dir}) catch return error.Unexpected;
+    if (statPath(objects) == null) {
+        if (common_dir.ptr != gd.ptr) allocator.free(common_dir);
+        allocator.free(gd);
+        return null;
+    }
+
+    const wt: ?[]const u8 = if (worktree_opt) |w| try allocator.dupe(u8, w) else null;
+    return .{
+        .allocator = allocator,
+        .worktree = wt,
+        .git_dir = gd,
+        .common_dir = common_dir,
+        .kind = kind,
+    };
+}
+
 /// Read the object format from `<common_dir>/config`
 /// (`extensions.objectformat = sha256`). Defaults to SHA-1 when the config
 /// file is missing, unparsable, or carries no such extension. Section and
@@ -201,4 +283,57 @@ fn initFromGitFile(allocator: std.mem.Allocator, worktree: []const u8, git_file:
         .common_dir = common_dir,
         .kind = kind,
     };
+}
+
+test "fromEnv resolves a repository from GIT_DIR" {
+    const allocator = std.testing.allocator;
+    const tio = std.Io.Threaded.global_single_threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // Minimal git directory layout: HEAD plus objects/ and refs/.
+    try tmp.dir.writeFile(tio, .{ .sub_path = "HEAD", .data = "ref: refs/heads/main\n" });
+    try tmp.dir.createDirPath(tio, "objects");
+    try tmp.dir.createDirPath(tio, "refs");
+
+    const git_dir = try tmp.dir.realPathFileAlloc(tio, ".", allocator);
+    defer allocator.free(git_dir);
+
+    // Unset GIT_DIR: null, so the caller falls back to directory-walk discovery.
+    try std.testing.expect((try fromEnv(allocator, null, null)) == null);
+    // Empty GIT_DIR behaves the same as unset.
+    try std.testing.expect((try fromEnv(allocator, "", null)) == null);
+    // GIT_DIR set but not a repository: fatal, matching git.
+    try std.testing.expectError(error.NotARepository, fromEnv(allocator, "/no/such/git/dir", null));
+
+    // GIT_DIR pointing at the layout: a bare repository rooted there.
+    var repo = (try fromEnv(allocator, git_dir, null)).?;
+    defer repo.deinit();
+    try std.testing.expectEqual(RepoKind.bare, repo.kind);
+    try std.testing.expect(repo.worktree == null);
+    try std.testing.expectEqualStrings(git_dir, repo.git_dir);
+    try std.testing.expectEqualStrings(git_dir, repo.common_dir);
+}
+
+test "fromEnv records the working tree from GIT_WORK_TREE" {
+    const allocator = std.testing.allocator;
+    const tio = std.Io.Threaded.global_single_threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(tio, "gitdir/objects");
+    try tmp.dir.createDirPath(tio, "gitdir/refs");
+    try tmp.dir.writeFile(tio, .{ .sub_path = "gitdir/HEAD", .data = "ref: refs/heads/main\n" });
+    try tmp.dir.createDirPath(tio, "worktree");
+
+    const git_dir = try tmp.dir.realPathFileAlloc(tio, "gitdir", allocator);
+    defer allocator.free(git_dir);
+    const work_tree = try tmp.dir.realPathFileAlloc(tio, "worktree", allocator);
+    defer allocator.free(work_tree);
+
+    var repo = (try fromEnv(allocator, git_dir, work_tree)).?;
+    defer repo.deinit();
+    try std.testing.expectEqual(RepoKind.normal, repo.kind);
+    try std.testing.expectEqualStrings(work_tree, repo.worktree.?);
+    try std.testing.expectEqualStrings(git_dir, repo.git_dir);
 }
