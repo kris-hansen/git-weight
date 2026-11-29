@@ -140,23 +140,53 @@ pub fn main(init: std.process.Init) !void {
     const show_progress = progress.shouldShow(argv.len - 1, stderr_tty);
     if (show_progress) heartbeat.start();
 
-    const code = run(init.io, allocator, w, errw, &opts, if (show_progress) &heartbeat else null);
+    const git_dir_env = init.environ_map.get("GIT_DIR");
+    const work_tree_env = init.environ_map.get("GIT_WORK_TREE");
+
+    const code = run(init.io, allocator, w, errw, &opts, if (show_progress) &heartbeat else null, git_dir_env, work_tree_env);
     try w.flush();
     try errw.flush();
     flushed = true;
     if (code != exit_success) std.process.exit(code);
 }
 
-fn run(io: std.Io, allocator: std.mem.Allocator, w: *std.Io.Writer, errw: *std.Io.Writer, opts: *const args_mod.Options, heartbeat: ?*progress.Heartbeat) ExitCode {
+fn run(io: std.Io, allocator: std.mem.Allocator, w: *std.Io.Writer, errw: *std.Io.Writer, opts: *const args_mod.Options, heartbeat: ?*progress.Heartbeat, git_dir_env: ?[]const u8, work_tree_env: ?[]const u8) ExitCode {
     // Every return path ends the heartbeat line before main flushes output
     // or error text.
     defer if (heartbeat) |hb| hb.finish();
     var timer = Timer.init(io, errw, opts.verbose);
 
-    const start_path = opts.repo_path orelse ".";
-    var repo = repository.discover(allocator, start_path) catch |err| switch (err) {
-        error.OutOfMemory => return fail(errw, exit_general, "error: out of memory"),
-        else => return fail(errw, exit_not_found, "error: not inside a Git repository"),
+    var repo = resolveRepo: {
+        // An explicit --repo/positional path is a location to discover from;
+        // it takes precedence and ignores GIT_DIR, like `git -C <path>`.
+        if (opts.repo_path) |p| {
+            break :resolveRepo repository.discover(allocator, p) catch |err| switch (err) {
+                error.OutOfMemory => return fail(errw, exit_general, "error: out of memory"),
+                else => {
+                    errw.print("error: no Git repository found at '{s}'\n", .{p}) catch {};
+                    return exit_not_found;
+                },
+            };
+        }
+        // No explicit path: honor GIT_DIR / GIT_WORK_TREE as `git` does, then
+        // fall back to walking up from the working directory.
+        if (repository.fromEnv(allocator, git_dir_env, work_tree_env)) |maybe| {
+            if (maybe) |r| break :resolveRepo r;
+        } else |err| switch (err) {
+            error.OutOfMemory => return fail(errw, exit_general, "error: out of memory"),
+            else => {
+                errw.writeAll("error: GIT_DIR is set but does not point to a Git repository\n") catch {};
+                return exit_not_found;
+            },
+        }
+        break :resolveRepo repository.discover(allocator, ".") catch |err| switch (err) {
+            error.OutOfMemory => return fail(errw, exit_general, "error: out of memory"),
+            else => {
+                errw.writeAll("error: not inside a Git repository\n") catch {};
+                errw.writeAll("hint: run git-weight inside a Git working tree, pass --repo <path>, or set GIT_DIR to the repository's git directory\n") catch {};
+                return exit_not_found;
+            },
+        };
     };
 
     var store = objects.ObjectStore.open(allocator, &repo) catch |err| switch (err) {
